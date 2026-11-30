@@ -2,15 +2,21 @@
 
 WebRouter (https://github.com/Nimbleway/webrouter) is an open-source library
 that puts one interface in front of several search and extraction providers.
-It works with no API key. A provider key set in the environment, such as
-TAVILY_API_KEY, EXA_API_KEY or FIRECRAWL_API_KEY, adds that provider to the
-routing, and the calls it serves are billed to that key.
+It works with no API key and does not discover provider credentials from the
+process environment. To use a paid provider, pass its key explicitly through
+provider_api_keys; calls served by that provider are billed to that key.
 """
 
-from pydantic import BaseModel, Field
+from crewai.tools import BaseTool
+from pydantic import BaseModel, Field, SecretStr
 from web_router import WebRouter, WebRouterError
 
-from crewai.tools import BaseTool
+
+def _error_text(message: str, keys: dict[str, SecretStr]) -> str:
+    for key in keys.values():
+        if value := key.get_secret_value():
+            message = message.replace(value, "[redacted]")
+    return message
 
 
 def _clip(text: str, limit: int | None) -> str:
@@ -45,6 +51,12 @@ class WebRouterSearchTool(BaseTool):
         default=None,
         description="Send every call to this provider, e.g. 'tavily'. None lets WebRouter pick and fall back.",
     )
+    provider_api_keys: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        exclude=True,
+        repr=False,
+        description="Explicit provider API keys, e.g. {'tavily': SecretStr(key)}. Empty uses keyless backends.",
+    )
     max_chars_per_result: int | None = Field(
         default=1000,
         description="Cap on each result's snippet. None for no cap.",
@@ -57,7 +69,13 @@ class WebRouterSearchTool(BaseTool):
         include_domains: list[str] | None = None,
     ) -> str:
         try:
-            with WebRouter() as router:
+            with WebRouter(
+                use_environment=False,
+                provider_config={
+                    provider: {"api_key": key.get_secret_value()}
+                    for provider, key in self.provider_api_keys.items()
+                },
+            ) as router:
                 response = router.search(
                     query,
                     provider=self.provider,
@@ -65,7 +83,7 @@ class WebRouterSearchTool(BaseTool):
                     include_domains=include_domains,
                 )
         except WebRouterError as error:
-            return f"Search failed: {error}"
+            return f"Search failed: {_error_text(str(error), self.provider_api_keys)}"
 
         if not response.results:
             return f"No results for {query!r}."
@@ -99,6 +117,12 @@ class WebRouterExtractTool(BaseTool):
         default=None,
         description="Send every call to this provider, e.g. 'firecrawl'. None lets WebRouter pick and fall back.",
     )
+    provider_api_keys: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        exclude=True,
+        repr=False,
+        description="Explicit provider API keys, e.g. {'tavily': SecretStr(key)}. Empty uses keyless backends.",
+    )
     max_chars_per_page: int | None = Field(
         default=20000,
         description="Cap on each page's content. None for no cap.",
@@ -106,12 +130,18 @@ class WebRouterExtractTool(BaseTool):
 
     def _run(self, urls: list[str]) -> str:
         try:
-            with WebRouter() as router:
+            with WebRouter(
+                use_environment=False,
+                provider_config={
+                    provider: {"api_key": key.get_secret_value()}
+                    for provider, key in self.provider_api_keys.items()
+                },
+            ) as router:
                 response = router.extract(
                     urls, provider=self.provider, format="markdown"
                 )
         except WebRouterError as error:
-            return f"Could not read {', '.join(urls)}: {error}"
+            return f"Could not read {', '.join(urls)}: {_error_text(str(error), self.provider_api_keys)}"
 
         sections = []
         for document in response.documents:
@@ -120,7 +150,8 @@ class WebRouterExtractTool(BaseTool):
             sections.append(f"# {title}\nURL: {document.url}\n\n{content}")
         if response.failures:
             failed = "\n".join(
-                f"- {failure.url}: {failure.error}" for failure in response.failures
+                f"- {failure.url}: {_error_text(failure.error, self.provider_api_keys)}"
+                for failure in response.failures
             )
             sections.append(f"Could not read:\n{failed}")
         return "\n\n---\n\n".join(sections)

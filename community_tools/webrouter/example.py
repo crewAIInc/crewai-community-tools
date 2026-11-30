@@ -3,17 +3,19 @@
     pip install -r requirements.txt
     python example.py
 
-No API key is required: WebRouter searches and reads pages through the
-providers' free tiers. Optional provider keys, read from the environment, add
-providers to the routing and bill the calls they serve, for example
-TAVILY_API_KEY, EXA_API_KEY, FIRECRAWL_API_KEY or NIMBLE_API_KEY. The crew runs
-only when OPENAI_API_KEY or MODEL is already set.
+No API key is required. The tools use keyless backends and ignore ambient
+provider keys such as TAVILY_API_KEY. To opt in to Tavily for these tools,
+set WEBROUTER_TAVILY_API_KEY: this example explicitly forwards only that key.
+Alternatively, pass provider_api_keys={"tavily": SecretStr(key)} when building
+a tool. Explicit provider selection, e.g. provider="tavily", still works and
+requires its key for a paid provider. Calls using that key are billed to it.
+The crew runs only when OPENAI_API_KEY or MODEL is already set.
 """
 
 import os
 
 from crewai import Agent, Crew, Process, Task
-
+from pydantic import SecretStr
 from tool import WebRouterExtractTool, WebRouterSearchTool
 
 
@@ -55,8 +57,11 @@ def run_crew(search: WebRouterSearchTool, extract: WebRouterExtractTool) -> None
 
 
 def main() -> None:
-    search = WebRouterSearchTool()
-    extract = WebRouterExtractTool()
+    provider_api_keys = {}
+    if key := os.environ.get("WEBROUTER_TAVILY_API_KEY"):
+        provider_api_keys["tavily"] = SecretStr(key)
+    search = WebRouterSearchTool(provider_api_keys=provider_api_keys)
+    extract = WebRouterExtractTool(provider_api_keys=provider_api_keys)
     direct_call(search, extract)
 
     if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("MODEL"):
