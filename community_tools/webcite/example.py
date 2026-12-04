@@ -5,8 +5,15 @@
     python example.py
 
 Environment variables:
-    WEBCITE_API_KEY  required for the direct calls; each call spends credits.
+    WEBCITE_API_KEY  required. Every call spends real credits in the key's account:
+                     verify 4, search 2, extraction per page.
+    WEBCITE_API_URL  optional, https only. Defaults to https://api.webcite.co.
     OPENAI_API_KEY or MODEL  the crew runs only when one of them is set.
+
+The claim, query and document URL below are sent to Webcite. WebciteExtractDocumentTool
+reads URLs only. To let it upload local files, pass allowed_dir=Path("some/folder"); it then
+accepts files inside that folder and nothing else. The crew's tools are capped with max_calls
+so an agent cannot spend credits without limit.
 """
 
 import os
@@ -38,7 +45,9 @@ def direct_call(
     print(search.run(query="Great Wall of China visibility from space", limit=3))
 
 
-def run_crew(verify: WebciteVerifyClaimTool, search: WebciteSearchSourcesTool) -> None:
+def run_crew() -> None:
+    verify = WebciteVerifyClaimTool(max_calls=3)
+    search = WebciteSearchSourcesTool(max_calls=3)
     agent = Agent(
         role="Fact checker",
         goal="Say whether each claim holds, citing the sources Webcite returns",
@@ -80,7 +89,7 @@ def main() -> None:
         return
 
     print()
-    run_crew(verify, search)
+    run_crew()
 
 
 if __name__ == "__main__":
