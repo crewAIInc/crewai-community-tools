@@ -141,7 +141,7 @@ class FoxAPIsFormDSchema(BaseModel):
     )
     limit: int = Field(
         default=10,
-        description="Most records to return; each returned record is charged.",
+        description="Most records to return; credits are charged per started block of 10 rows returned.",
     )
 
 
@@ -174,7 +174,7 @@ class FoxAPIsLayoffsSchema(BaseModel):
     )
     limit: int = Field(
         default=10,
-        description="Most records to return; each returned record is charged.",
+        description="Most records to return; credits are charged per started block of 10 rows returned.",
     )
 
 
