@@ -5,9 +5,7 @@
     python example.py
 
 Environment variables:
-- HUNTAPI_API_KEY (required): HuntAPI API key. Each metadata read or download uses
-  HuntAPI credits. Downloads run on HuntAPI's servers and return a link; nothing is
-  saved locally.
+- HUNTAPI_API_KEY (required): HuntAPI API key. Metadata reads are free.
 - OPENAI_API_KEY, or MODEL for another provider: only for the crew part.
 """
 
@@ -16,7 +14,7 @@ import os
 from crewai import Agent, Crew, Process, Task
 from crewai.tools import BaseTool
 
-from tool import HuntAPIAudioDownloadTool, HuntAPIMediaMetadataTool, HuntAPIVideoDownloadTool
+from tool import HuntAPIMediaMetadataTool
 
 
 def direct_call(tools: list[BaseTool]) -> None:
@@ -30,7 +28,7 @@ def run_crew(tools: list[BaseTool]) -> None:
     agent = Agent(
         role="Media assistant",
         goal="Answer questions about public videos",
-        backstory=("You read video details with HuntAPI before you answer, and you only start a download when asked."),
+        backstory="You read video details with HuntAPI before you answer.",
         tools=tools,
         verbose=True,
     )
@@ -56,7 +54,7 @@ def main() -> None:
         print("Set HUNTAPI_API_KEY first. Get a key at https://app.huntapi.com")
         return
 
-    tools: list[BaseTool] = [HuntAPIMediaMetadataTool(), HuntAPIVideoDownloadTool(), HuntAPIAudioDownloadTool()]
+    tools: list[BaseTool] = [HuntAPIMediaMetadataTool()]
     direct_call(tools)
 
     if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("MODEL"):
