@@ -1,20 +1,28 @@
 """Harny memory tools for CrewAI: long-term memory of each person that keeps up when facts change.
 
-Harny gives every customer of an app their own AI agent, one that knows that customer and acts for them.
-These two tools bring the part that knows each person to a CrewAI agent. One tool instance serves one person.
-The key is read from HARNY_API_KEY.
+Harny gives every customer of an app their own AI agent, one that knows that customer
+and acts for them. These two tools bring the part that knows each person to a CrewAI
+agent. One tool instance serves one person, fixed when the tool is built, so the agent
+cannot choose whose memory it reads or writes.
+
+The app key comes from ``api_key=``, else the HARNY_API_KEY environment variable, else
+the key ``harny init`` saved in ``.env``. Without one, building a tool raises
+``harny.HarnyMissingKeyError``.
+
+``harny_remember`` stores whatever text the agent passes to it. If the agent reads
+untrusted input (a web page, an email, a document from someone else), that text can end
+up in the person's long-term memory. Give ``harny_remember`` only to agents whose input
+you trust, or check what they save.
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
-from datetime import datetime, timezone
-from typing import Any
+import time
+from typing import Any, Literal
 
-import httpx
 from crewai.tools import BaseTool, EnvVar
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr
 
 
 class HarnyRecallToolSchema(BaseModel):
@@ -33,7 +41,10 @@ class HarnyRememberToolSchema(BaseModel):
     content: str = Field(
         ...,
         min_length=1,
-        description="One fact worth keeping, written as a full sentence, e.g. 'Nadia prefers async standups.'",
+        description=(
+            "One fact worth keeping, written as a full sentence, "
+            "e.g. 'Nadia prefers async standups.'"
+        ),
     )
     label: str | None = Field(
         default=None, description="An optional short name for the fact."
@@ -46,9 +57,7 @@ def _fact_id(user: str, text: str) -> str:
 
 
 def _now_iso() -> str:
-    return (
-        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    )
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _code(exc: Exception) -> str:
@@ -67,15 +76,17 @@ class HarnyMemoryToolBase(BaseTool):
         min_length=1,
         description="Your id for the person this agent is talking to.",
     )
-    level: str = Field(
+    level: Literal["low", "medium", "high", "extra-high"] = Field(
         default="medium",
-        description="Evidence size for recall: low, medium, high or extra-high.",
+        description="How much evidence recall may return.",
     )
-    api_key: str | None = Field(
+    api_key: SecretStr | None = Field(
         default=None,
-        repr=False,
         exclude=True,
-        description="Harny app key. Defaults to the HARNY_API_KEY environment variable.",
+        description=(
+            "Harny app key (starts with fsa_). "
+            "Defaults to HARNY_API_KEY, then the key `harny init` saved in .env."
+        ),
     )
     base_url: str | None = Field(
         default=None,
@@ -85,8 +96,11 @@ class HarnyMemoryToolBase(BaseTool):
         default_factory=lambda: [
             EnvVar(
                 name="HARNY_API_KEY",
-                description="Harny app key, unless passed to the constructor.",
-                required=False,
+                description=(
+                    "Harny app key (starts with fsa_). A key passed as api_key= "
+                    "is used first."
+                ),
+                required=True,
             ),
         ]
     )
@@ -101,30 +115,32 @@ class HarnyMemoryToolBase(BaseTool):
             from harny import HarnyError, SyncHarnyClient
         except ImportError as exc:
             raise ImportError(
-                "Install Harny with `pip install -r requirements.txt` (or `pip install harny`)."
+                "Install Harny with `pip install -r requirements.txt` "
+                "(or `pip install harny`)."
             ) from exc
         self._error_type = HarnyError
-        self._client = (
-            client
-            if client is not None
-            else SyncHarnyClient(api_key=self.api_key, base_url=self.base_url)
-        )
+        if client is None:
+            key = self.api_key.get_secret_value() if self.api_key else None
+            client = SyncHarnyClient(api_key=key, base_url=self.base_url)
+        self._client = client
 
     def _add_person(self) -> None:
-        """Create the person in the Harny app (first save for someone Harny has not seen yet)."""
-        base = (
-            self.base_url or os.environ.get("HARNY_API_URL") or "https://api.harny.ai"
-        ).rstrip("/")
-        if not base.endswith("/v1"):
-            base += "/v1"
-        key = self.api_key or os.environ.get("HARNY_API_KEY", "")
-        response = httpx.post(
-            f"{base}/users",
-            headers={"Authorization": f"Bearer {key}"},
-            json={"identifier": self.user, "identifier_type": "app_id"},
-            timeout=30,
+        """Add the person to the Harny app: the first save for someone it has not seen."""
+        ensure_user = getattr(self._client, "ensure_user", None)
+        if callable(ensure_user):  # harny 0.1.9 and later
+            ensure_user(self.user)
+            return
+        # harny 0.1.8 has no public call that adds a person without an email:
+        # provision_user needs one and moves the client to that person's own key.
+        # So this sends POST /users with your id only (the request the next SDK
+        # release wraps as ensure_user) through the client's own request method, on
+        # the client's own address and app key. No address or key is rebuilt here.
+        self._client._request_json(
+            "POST",
+            "/users",
+            json_body={"identifier": self.user, "identifier_type": "app_id"},
+            auth_mode="app",
         )
-        response.raise_for_status()
 
 
 class HarnyRecallTool(HarnyMemoryToolBase):
@@ -132,9 +148,10 @@ class HarnyRecallTool(HarnyMemoryToolBase):
 
     name: str = "harny_recall"
     description: str = (
-        "Recall long-term memory for this person across chat sessions: their preferences, past decisions, plans and "
-        "anything they told you before. Use it before answering anything that depends on what they said earlier. "
-        "Returns dated facts; where two facts disagree, the newer one wins."
+        "Recall long-term memory for this person across chat sessions: their "
+        "preferences, past decisions, plans and anything they told you before. Use it "
+        "before answering anything that depends on what they said earlier. Returns "
+        "dated facts; where two facts disagree, the newer one wins."
     )
     args_schema: type[BaseModel] = HarnyRecallToolSchema
 
@@ -166,9 +183,9 @@ class HarnyRememberTool(HarnyMemoryToolBase):
 
     name: str = "harny_remember"
     description: str = (
-        "Remember one fact in this person's long-term memory across chat sessions (a preference, decision, plan or "
-        "detail they would expect you to remember). Write it as a full sentence. Saved facts are recalled in later "
-        "conversations."
+        "Remember one fact in this person's long-term memory across chat sessions (a "
+        "preference, decision, plan or detail they would expect you to remember). Write "
+        "it as a full sentence. Saved facts are recalled in later conversations."
     )
     args_schema: type[BaseModel] = HarnyRememberToolSchema
 
@@ -190,6 +207,6 @@ class HarnyRememberTool(HarnyMemoryToolBase):
                     raise
                 self._add_person()
                 receipt = self._save(content, label)
-        except (self._error_type, httpx.HTTPError) as exc:
+        except self._error_type as exc:  # reported to the agent in words, not raised
             return f"Could not save that right now ({_code(exc)})."
         return "Already remembered." if receipt.unchanged else "Remembered."
