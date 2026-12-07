@@ -1,0 +1,2 @@
+crewai>=1.15.0
+schemagate>=1.22.0
