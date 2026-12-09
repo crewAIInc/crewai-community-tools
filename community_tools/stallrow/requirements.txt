@@ -1,0 +1,3 @@
+crewai>=0.80.0
+requests>=2.32
+eth-account>=0.13
