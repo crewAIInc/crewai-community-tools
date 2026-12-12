@@ -1,4 +1,4 @@
 crewai>=1.15.0
 gnani-vachana>=0.12.0
-openai>=2
+openai>=2,<3
 pydantic>=2

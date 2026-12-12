@@ -1,14 +1,15 @@
 """Set GNANI_API_KEY to a Gnani key with access to speech and Evon.
 
-Run inside this folder with a recording of up to 30 seconds:
+Run inside this folder with a short recording:
 
     pip install -r requirements.txt
     python example.py question.wav
     python example.py question.wav --stt-model prisma-v2.5 --tts-model timbre-v2.5 --language hi-IN
 
 The example sends your recording to Prisma, answers it with Evon v3.5 and
-saves the spoken reply in the current directory. Add --agent to also run a
-CrewAI agent with the same tools. Both workflows make billable API calls.
+saves the spoken reply in a private temporary directory unless --output-dir
+is provided. The provider applies recording limits. Add --agent to also run
+a CrewAI agent with the same tools. Both workflows make billable API calls.
 """
 
 import argparse
@@ -16,10 +17,8 @@ import os
 from pathlib import Path
 
 from crewai import LLM, Agent
-from gnani.stt.exceptions import GnaniSTTError
-from gnani.tts.exceptions import GnaniTTSError
-from openai import APIStatusError
-from tool import GnaniPrismaTool, GnaniTimbreTool
+from openai import APIError, APIStatusError
+from tool import NO_SPEECH, GnaniPrismaTool, GnaniTimbreTool
 
 
 def run_agent(
@@ -37,16 +36,20 @@ def run_agent(
     if language:
         instruction += f" with language_code={language}"
     result = agent.kickoff(
-        instruction + ". Answer in one short sentence in the speaker's language, "
-        "synthesize your answer, and return only the WAV path from the tool."
+        instruction + f'. If the tool returns "{NO_SPEECH}", return that notice '
+        "without synthesizing anything. Otherwise answer in one short sentence in "
+        "the speaker's language, synthesize the answer, and return only the WAV path."
     )
+    if result.raw.strip() == NO_SPEECH:
+        print(NO_SPEECH, "No reply was generated.")
+        return
     output = Path(result.raw.strip())
     if (
         output.parent.resolve() != tts.output_dir.resolve()
         or output.suffix != ".wav"
         or not output.is_file()
     ):
-        raise RuntimeError(f"The agent did not return a spoken reply: {result.raw}")
+        raise RuntimeError("The agent did not return a spoken reply.")
     print("Agent:", output)
 
 
@@ -60,7 +63,11 @@ def main() -> None:
         "--tts-model", choices=("timbre-v3.0", "timbre-v2.5"), default="timbre-v3.0"
     )
     parser.add_argument("--language", help="Spoken language, e.g. hi-IN or en-IN.")
-    parser.add_argument("--output-dir", type=Path, default=Path("."))
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="WAV output directory (default: private temp directory).",
+    )
     parser.add_argument(
         "--agent", action="store_true", help="Also run the agent example."
     )
@@ -69,9 +76,13 @@ def main() -> None:
         parser.exit(1, "Set GNANI_API_KEY before running this example.\n")
 
     stt = GnaniPrismaTool(audio_file=args.recording, model=args.stt_model)
-    tts = GnaniTimbreTool(
-        output_dir=args.output_dir, model=args.tts_model, result_as_answer=True
-    )
+    tts_options = {"output_dir": args.output_dir} if args.output_dir is not None else {}
+    try:
+        tts = GnaniTimbreTool(
+            model=args.tts_model, result_as_answer=True, **tts_options
+        )
+    except OSError:
+        parser.exit(1, "Could not create the temporary WAV output directory.\n")
     llm = LLM(
         model="evon-v3.5",
         provider="openai",
@@ -83,8 +94,8 @@ def main() -> None:
 
     try:
         transcript = stt.run(language_code=args.language)
-        if not transcript.strip():
-            print("Prisma heard no speech. No reply was generated.")
+        if transcript == NO_SPEECH:
+            print(NO_SPEECH, "No reply was generated.")
             return
         print("Transcript:", transcript)
         reply = llm.call(
@@ -106,9 +117,11 @@ def main() -> None:
     except APIStatusError as exc:
         parser.exit(
             1,
-            f"Evon request failed (HTTP {exc.status_code}, {exc.code or 'API error'}).\n",
+            f"Evon request failed (HTTP {exc.status_code}).\n",
         )
-    except (GnaniSTTError, GnaniTTSError, OSError, ValueError, RuntimeError) as exc:
+    except APIError:
+        parser.exit(1, "Evon request failed. Check the API key and connection.\n")
+    except (ValueError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

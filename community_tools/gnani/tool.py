@@ -1,7 +1,7 @@
 """CrewAI tools for Gnani's Prisma transcription and Timbre speech synthesis."""
 
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Literal
 
 from crewai.tools import BaseTool
@@ -10,6 +10,9 @@ from gnani.stt.exceptions import APIError as STTAPIError
 from gnani.tts import GnaniTTSClient
 from gnani.tts.exceptions import APIError as TTSAPIError
 from pydantic import BaseModel, Field
+
+
+NO_SPEECH = "Prisma heard no speech."
 
 
 class PrismaInput(BaseModel):
@@ -23,8 +26,8 @@ class PrismaInput(BaseModel):
 class GnaniPrismaTool(BaseTool):
     name: str = "gnani_transcribe"
     description: str = (
-        "Transcribe the configured local recording (up to 30 seconds) with Gnani "
-        "Prisma. Returns the spoken words, or an empty string if no speech is heard."
+        "Transcribe the configured local recording with Gnani Prisma. Returns the "
+        "spoken words or a no-speech notice. The provider applies recording limits."
     )
     args_schema: type[BaseModel] = PrismaInput
     audio_file: Path
@@ -43,6 +46,11 @@ class GnaniPrismaTool(BaseTool):
             raise RuntimeError(
                 f"Prisma request failed (HTTP {exc.status_code})."
             ) from None
+        except Exception:
+            # The SDK may propagate transport or file errors with private details.
+            raise RuntimeError(
+                "Prisma could not transcribe the recording. Check the file, API key and connection."
+            ) from None
 
         if (
             not isinstance(result, dict)
@@ -50,7 +58,7 @@ class GnaniPrismaTool(BaseTool):
             or not isinstance(result.get("transcript"), str)
         ):
             raise ValueError("Prisma did not return a transcript.")
-        return result["transcript"]
+        return result["transcript"].strip() or NO_SPEECH
 
 
 class TimbreInput(BaseModel):
@@ -64,18 +72,20 @@ class GnaniTimbreTool(BaseTool):
     name: str = "gnani_synthesize"
     description: str = (
         "Read up to 2,048 characters aloud with Gnani Timbre. Returns the path "
-        "of a new WAV file in the configured output directory."
+        "of a new WAV file in the configured output directory, or a private temporary "
+        "directory by default."
     )
     args_schema: type[BaseModel] = TimbreInput
     model: Literal["timbre-v3.0", "timbre-v2.5"] = "timbre-v3.0"
     voice: str | None = None
-    output_dir: Path = Path(".")
+    output_dir: Path = Field(
+        default_factory=lambda: Path(mkdtemp(prefix="gnani-timbre-"))
+    )
 
     def _run(self, text: str, language: str = "auto") -> str:
         if not text.strip() or len(text) > 2048:
             raise ValueError("Timbre needs 1 to 2,048 characters of non-blank text.")
         voice = self.voice or ("Shivani" if self.model == "timbre-v3.0" else "Pranav")
-        self.output_dir.mkdir(parents=True, exist_ok=True)
         try:
             audio = GnaniTTSClient().synthesize(
                 text, voice=voice, model=self.model, language=language
@@ -85,10 +95,26 @@ class GnaniTimbreTool(BaseTool):
                 f"Timbre request failed (HTTP {exc.status_code})."
             ) from None
 
-        if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        except Exception:
+            # Do not expose SDK exceptions, which can include request details.
+            raise RuntimeError(
+                "Timbre could not synthesize speech. Check the inputs, API key and connection."
+            ) from None
+
+        if (
+            not isinstance(audio, (bytes, bytearray))
+            or audio[:4] != b"RIFF"
+            or audio[8:12] != b"WAVE"
+        ):
             raise ValueError("Timbre did not return WAV audio.")
-        with NamedTemporaryFile(
-            dir=self.output_dir, prefix="timbre-", suffix=".wav", delete=False
-        ) as wav:
-            wav.write(audio)
-        return wav.name
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                dir=self.output_dir, prefix="timbre-", suffix=".wav", delete=False
+            ) as wav:
+                wav.write(audio)
+            return wav.name
+        except OSError:
+            raise RuntimeError(
+                "Timbre could not save the WAV. Check the output directory."
+            ) from None
