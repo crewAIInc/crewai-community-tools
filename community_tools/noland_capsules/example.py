@@ -3,8 +3,9 @@
     pip install -r requirements.txt
     python example.py
 
-No API key is required for the direct calls. The crew runs only when
-OPENAI_API_KEY or MODEL is already set.
+No environment variable and no API key are needed to use the Noland Context
+Capsules tools. Only the optional CrewAI Crew agent run needs an LLM provider
+key (OPENAI_API_KEY or MODEL), and only if you run a crew.
 """
 
 import os
@@ -41,7 +42,7 @@ def run_crew(
 ) -> None:
     agent = Agent(
         role="Platform researcher",
-        goal="Answer browser support questions from verified capsule data",
+        goal="Answer browser support questions from free capsule data",
         backstory=(
             "You look up free Noland Context Capsules before you answer. "
             "You cite the capsule id and verified_at for every fact."
