@@ -88,8 +88,9 @@ def main() -> None:
         provider="openai",
         base_url="https://api.vachana.ai/v1",
         api_key=api_key,
-        reasoning_effort="none",
-        max_tokens=256,
+        # Pass Evon's setting explicitly; CrewAI omits reasoning_effort for this model.
+        extra_body={"enable_thinking": False},
+        max_tokens=768,
     )
 
     try:
