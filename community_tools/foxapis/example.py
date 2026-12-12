@@ -28,7 +28,12 @@ def show(label: str, text: str) -> None:
     except ValueError:
         print(text)
         return
-    rows = next((v for v in data.values() if isinstance(v, list)), [])
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        rows = next((v for v in data.values() if isinstance(v, list)), [])
+    else:
+        rows = []
     print(f"rows: {len(rows)}")
     print(text[:600])
     print()

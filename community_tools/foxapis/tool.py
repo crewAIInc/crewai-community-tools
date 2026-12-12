@@ -17,6 +17,21 @@ from pydantic import BaseModel, Field, SecretStr
 _BASE_URL = "https://api.foxapis.com"
 _KEY_URL = "https://foxapis.com/trial/?ref=crewai"
 _TIMEOUT = 60
+# Answers are third-party data: cap what goes back into the agent's context.
+_MAX_CHARS = 8000
+# Bounds on rows per call, so one call cannot spend credits without limit.
+_MAX_LIST_ROWS = 50
+_MAX_FILINGS = 10
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= _MAX_CHARS:
+        return text
+    cut = len(text) - _MAX_CHARS
+    return (
+        text[:_MAX_CHARS]
+        + f"\n... [truncated: {cut} more characters. Narrow the filters or lower the limit.]"
+    )
 
 
 class _FoxAPIsBase(BaseTool):
@@ -68,7 +83,7 @@ class _FoxAPIsBase(BaseTool):
             if not response.ok:
                 detail = response.text[:200].replace(key, "[redacted]")
                 return f"Error: FoxAPIs answered {response.status_code}: {detail}"
-            return json.dumps(response.json(), indent=2)
+            return _truncate(json.dumps(response.json(), indent=2))
         except (requests.RequestException, ValueError) as error:
             return f"Error: the FoxAPIs request failed: {str(error).replace(key, '[redacted]')}"
 
@@ -91,7 +106,9 @@ class FoxAPIsEnrichPersonTool(_FoxAPIsBase):
     name: str = "foxapis_enrich_person"
     description: str = (
         "Resolve a named person to sourced identity and contact fields. "
-        "Optionally narrow by company, title, LinkedIn URL or company domain."
+        "Optionally narrow by company, title, LinkedIn URL or company domain. "
+        "Paid, and returns personal data: ask the user before using it, and only "
+        "look up people they have a legitimate reason to research."
     )
     args_schema: type[BaseModel] = FoxAPIsEnrichPersonSchema
 
@@ -116,7 +133,9 @@ class FoxAPIsFindEmailTool(_FoxAPIsBase):
     name: str = "foxapis_find_work_email"
     description: str = (
         "Find the best work email for a person at a company website, with its "
-        "verification status. Charged only when an email is found."
+        "verification status. Charged only when an email is found. "
+        "Paid, and returns personal data: ask the user before using it, and only "
+        "look up people they have a legitimate reason to contact."
     )
     args_schema: type[BaseModel] = FoxAPIsFindEmailSchema
 
@@ -141,7 +160,9 @@ class FoxAPIsFormDSchema(BaseModel):
     )
     limit: int = Field(
         default=10,
-        description="Most records to return; credits are charged per started block of 10 rows returned.",
+        ge=1,
+        le=_MAX_LIST_ROWS,
+        description=f"Most records to return (1 to {_MAX_LIST_ROWS}); credits are charged per started block of 10 rows returned.",
     )
 
 
@@ -174,7 +195,9 @@ class FoxAPIsLayoffsSchema(BaseModel):
     )
     limit: int = Field(
         default=10,
-        description="Most records to return; credits are charged per started block of 10 rows returned.",
+        ge=1,
+        le=_MAX_LIST_ROWS,
+        description=f"Most records to return (1 to {_MAX_LIST_ROWS}); credits are charged per started block of 10 rows returned.",
     )
 
 
@@ -208,8 +231,10 @@ class FoxAPIsExecutiveChangesSchema(BaseModel):
         default=None, description="Filed on or before this date (YYYY-MM-DD)."
     )
     page_size: int = Field(
-        default=10,
-        description="Most filings to return; each returned filing is charged.",
+        default=5,
+        ge=1,
+        le=_MAX_FILINGS,
+        description=f"Most filings to return (1 to {_MAX_FILINGS}); each returned filing is charged.",
     )
 
 
