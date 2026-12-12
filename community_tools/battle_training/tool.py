@@ -13,9 +13,11 @@ variable (create an account via POST https://api.battle.training/api/accounts;
 see https://api.battle.training/llms.txt).
 """
 
+import asyncio
 from datetime import datetime, timezone
 import os
 import time
+from urllib.parse import quote
 from typing import Any, ClassVar, Literal
 
 from crewai.tools import BaseTool
@@ -32,7 +34,8 @@ class BattleTrainingToolInput(BaseModel):
             "What to do: 'ladder' (top of the public ladder), 'bot' (one bot's "
             "profile, rating and version health), 'opponents' (a bot's "
             "head-to-head record), 'matches' (a bot's recent sets), or "
-            "'scrimmage' (run one unrated test set; needs BATTLE_TRAINING_API_KEY)."
+            "'scrimmage' (run one unrated test set; needs "
+            "BATTLE_TRAINING_API_KEY and consumes account quota)."
         ),
     )
     bot: str | None = Field(
@@ -68,6 +71,7 @@ class BattleTrainingTool(BaseTool):
     REQUEST_TIMEOUT: ClassVar[int] = 30
     SCRIMMAGE_POLL_SECONDS: ClassVar[int] = 2
     SCRIMMAGE_MAX_POLLS: ClassVar[int] = 30
+    SCRIMMAGE_DEADLINE_SECONDS: ClassVar[int] = 180
     USER_AGENT: ClassVar[str] = "crewai-community-tools battle-training"
 
     name: str = "battle_training"
@@ -77,21 +81,44 @@ class BattleTrainingTool(BaseTool):
         "health, head-to-head opponent records and recent match results, or "
         "run an unrated scrimmage to test a bot on a chosen seed. Use it to "
         "track how a bot is doing, scout opponents, or verify a new "
-        "controller version before uploading it."
+        "controller version before uploading it. Note: the scrimmage "
+        "action consumes battle.training account quota."
     )
     args_schema: type[BaseModel] = BattleTrainingToolInput
 
     # -- HTTP helpers -----------------------------------------------------
 
-    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         response = requests.get(
             f"{self.BASE_URL}{path}",
             params=params,
             headers={"User-Agent": self.USER_AGENT},
-            timeout=self.REQUEST_TIMEOUT,
+            timeout=timeout if timeout is not None else self.REQUEST_TIMEOUT,
         )
-        response.raise_for_status()
-        data: dict[str, Any] = response.json()
+        self._raise_for_status(response, path)
+        return self._json_object(response, path)
+
+    @staticmethod
+    def _raise_for_status(response: requests.Response, path: str) -> None:
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            exc.battle_training_path = path  # type: ignore[attr-defined]
+            raise
+
+    @staticmethod
+    def _json_object(response: requests.Response, path: str) -> dict[str, Any]:
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"battle.training returned an unexpected non-object JSON "
+                f"response for {path}: {type(data).__name__}"
+            )
         return data
 
     def _post(self, path: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
@@ -104,9 +131,8 @@ class BattleTrainingTool(BaseTool):
             },
             timeout=self.REQUEST_TIMEOUT,
         )
-        response.raise_for_status()
-        data: dict[str, Any] = response.json()
-        return data
+        self._raise_for_status(response, path)
+        return self._json_object(response, path)
 
     # -- Actions ----------------------------------------------------------
 
@@ -126,7 +152,7 @@ class BattleTrainingTool(BaseTool):
         return "\n".join(lines)
 
     def _bot(self, bot: str) -> str:
-        data = self._get(f"/api/bots/{bot}")
+        data = self._get(f"/api/bots/{quote(bot, safe='')}")
         armor = (data.get("theaters") or {}).get("armor") or {}
         lines = [
             (
@@ -161,11 +187,11 @@ class BattleTrainingTool(BaseTool):
             f"{ladder.get('losses')}L-{ladder.get('draws')}D"
             for ladder in data.get("ladders", [])
         )
-        lines.append(f"Bot page: https://battle.training/bots/{bot}")
+        lines.append(f"Bot page: https://battle.training/bots/{quote(bot, safe='')}")
         return "\n".join(lines)
 
     def _opponents(self, bot: str, limit: int) -> str:
-        data = self._get(f"/api/bots/{bot}/opponents")
+        data = self._get(f"/api/bots/{quote(bot, safe='')}/opponents")
         opponents = sorted(
             data.get("opponents", []),
             key=lambda o: o.get("games", 0),
@@ -235,8 +261,14 @@ class BattleTrainingTool(BaseTool):
         match_id = created.get("match_id")
         if not match_id:
             return f"Scrimmage request returned no match id: {created}"
+        deadline = time.monotonic() + self.SCRIMMAGE_DEADLINE_SECONDS
         for _ in range(self.SCRIMMAGE_MAX_POLLS):
-            match = self._get(f"/api/matches/{match_id}")
+            if time.monotonic() >= deadline:
+                break
+            match = self._get(
+                f"/api/matches/{quote(str(match_id), safe='')}",
+                timeout=max(1.0, min(self.REQUEST_TIMEOUT, deadline - time.monotonic())),
+            )
             if match.get("status") == "done":
                 side_a = (match.get("a") or {}).get("bot")
                 side_b = (match.get("b") or {}).get("bot")
@@ -252,10 +284,14 @@ class BattleTrainingTool(BaseTool):
                     f"({match.get('reason')}). "
                     f"Watch the replay: {match.get('watch_url')}"
                 )
-            time.sleep(self.SCRIMMAGE_POLL_SECONDS)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(self.SCRIMMAGE_POLL_SECONDS, remaining))
         return (
             f"Scrimmage {match_id} is still running. "
-            f"Check it at https://api.battle.training/api/matches/{match_id}"
+            f"Check it at https://api.battle.training/api/matches/"
+            f"{quote(str(match_id), safe='')}"
         )
 
     # -- Entry point ------------------------------------------------------
@@ -291,14 +327,19 @@ class BattleTrainingTool(BaseTool):
             )
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else "?"
-            if status == 404 and bot:
+            if status == 404:
+                path = getattr(exc, "battle_training_path", None)
+                where = f" for {path}" if path else ""
                 return (
-                    f"Bot '{bot}' was not found on battle.training. Check the "
-                    f"name (bot pages live at https://battle.training/bots/<name>)."
+                    f"battle.training returned HTTP 404{where}. The "
+                    f"requested bot or match may not exist; check the name "
+                    f"(bot pages live at https://battle.training/bots/<name>)."
                 )
             return f"battle.training API returned HTTP {status}: {exc}"
         except requests.RequestException as exc:
             return f"Could not reach the battle.training API: {exc}"
+        except ValueError as exc:
+            return str(exc)
 
     async def _arun(self, *args: Any, **kwargs: Any) -> str:
-        return self._run(*args, **kwargs)
+        return await asyncio.to_thread(self._run, *args, **kwargs)
