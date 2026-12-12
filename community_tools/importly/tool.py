@@ -1,8 +1,8 @@
 """Importly tools for CrewAI agents.
 
 Importly turns any video or audio link (YouTube, TikTok, X, podcasts and 1,000+
-other sites) into files, transcripts and metadata through one REST API, so it
-keeps working from servers and agent sandboxes where direct fetches get blocked.
+other sites) into transcripts and metadata through one REST API, so it keeps
+working from servers and agent sandboxes where direct fetches get blocked.
 
 Copy this folder into your project and install `requirements.txt`. The tools read
 IMPORTLY_API_KEY from the environment. Get a key at https://www.importly.io/login?mode=signup
@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 from crewai.tools import BaseTool, EnvVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 DEFAULT_BASE_URL = "https://api.importly.io"
 DEFAULT_TIMEOUT = 60.0
@@ -41,8 +41,10 @@ class ImportlyError(Exception):
         self.code = code
 
 
-def resolve_api_key(value: str | None) -> str:
+def resolve_api_key(value: SecretStr | str | None) -> str:
     """Return ``value`` or ``IMPORTLY_API_KEY``, stripped. Raises if neither is set."""
+    if isinstance(value, SecretStr):
+        value = value.get_secret_value()
     key = (value or os.environ.get(ENV) or "").strip()
     if not key:
         raise ImportlyError(
@@ -57,11 +59,6 @@ def check_url(url: str) -> str:
     if not re.match(r"^https?://[^/\s]+", url, re.IGNORECASE):
         raise ImportlyError(f"Pass an absolute http(s) media URL, such as https://youtu.be/...; got {url!r}.")
     return url
-
-
-def clean(values: dict[str, Any]) -> dict[str, Any]:
-    """Drop unset values."""
-    return {key: value for key, value in values.items() if value is not None and value != ""}
 
 
 def _redact(text: str, api_key: str) -> str:
@@ -112,7 +109,10 @@ def _decode(response: httpx.Response, api_key: str) -> dict[str, Any]:
         raise _error_from_body(body, response.status_code, api_key)
     if not isinstance(body, dict) or "data" not in body:
         raise ImportlyError("Importly returned an unexpected response; expected a data object.")
-    return body["data"]
+    data = body["data"]
+    if not isinstance(data, dict):
+        raise ImportlyError("Importly returned an unexpected response; expected a data object.")
+    return data
 
 
 def request(
@@ -145,7 +145,7 @@ def request(
 class _ImportlyTool(BaseTool):
     """Shared settings and async-job handling for the Importly tools. Errors come back as text."""
 
-    api_key: str | None = Field(default=None, description="Importly API key. Defaults to IMPORTLY_API_KEY.")
+    api_key: SecretStr | None = Field(default=None, description="Importly API key. Defaults to IMPORTLY_API_KEY.")
     base_url: str = DEFAULT_BASE_URL
     timeout: float = DEFAULT_TIMEOUT
     poll_timeout: float = DEFAULT_POLL_TIMEOUT
@@ -167,16 +167,22 @@ class _ImportlyTool(BaseTool):
         )
 
     def _await_job(self, data: dict[str, Any], status_path: str) -> dict[str, Any]:
-        """Return a finished job's ``data``, polling ``status_path`` until it is done."""
-        deadline = time.monotonic() + self.poll_timeout
-        while data.get("status") not in _DONE:
+        """Return a finished job's ``data``, polling ``status_path`` until it is done.
+
+        The jobId is read once from the submit response; status responses need not repeat it.
+        """
+        if data.get("status") not in _DONE:
             job_id = data.get("jobId")
             if not job_id:
                 raise ImportlyError("Importly did not return a jobId to poll.")
-            if time.monotonic() >= deadline:
-                raise ImportlyError(f"Importly job {job_id} was still running after {self.poll_timeout:g} seconds.")
-            time.sleep(self.poll_interval)
-            data = self._send("GET", status_path, {"id": job_id}, None)
+            deadline = time.monotonic() + self.poll_timeout
+            while data.get("status") not in _DONE:
+                if time.monotonic() >= deadline:
+                    raise ImportlyError(
+                        f"Importly job {job_id} was still running after {self.poll_timeout:g} seconds."
+                    )
+                time.sleep(self.poll_interval)
+                data = self._send("GET", status_path, {"id": job_id}, None)
         if data.get("status") == "failed":
             message = data.get("message") or "the job failed"
             code = data.get("code")
@@ -207,6 +213,8 @@ class ImportlyTranscriptTool(_ImportlyTool):
     args_schema: type[BaseModel] = ImportlyTranscriptToolSchema
     max_cost_dollars: float = Field(default=1.0, gt=0)
     """Cap the cost of a single transcription (per-minute speech-to-text can add up on long media)."""
+    max_output_chars: int = Field(default=50_000, gt=0)
+    """Cap the returned transcript length so a long video can't flood the agent's context."""
 
     def _output(self, data: dict[str, Any]) -> str:
         result = data.get("result") or {}
@@ -215,63 +223,21 @@ class ImportlyTranscriptTool(_ImportlyTool):
             raise ImportlyError("Importly finished the job but returned no transcript text.")
         language = result.get("language")
         header = f"Transcript ({language})\n\n" if language else "Transcript\n\n"
+        if len(text) > self.max_output_chars:
+            text = text[: self.max_output_chars] + "\n\n[transcript truncated]"
         return header + text
 
     def _run(self, url: str, **kwargs: Any) -> str:
         try:
-            body = {"url": check_url(url), "mode": "auto", "wait": True, "maxCostDollars": self.max_cost_dollars}
+            # Submit async and poll, rather than wait=True: a long job would otherwise
+            # outlive the client timeout and bill while the client reports a failure.
+            body = {"url": check_url(url), "mode": "auto", "maxCostDollars": self.max_cost_dollars}
             data = self._send("POST", "/transcribe", None, body)
             return self._output(self._await_job(data, "/transcribe/status"))
         except ImportlyError as exc:
             return str(exc)
-
-
-class ImportlyImportToolSchema(BaseModel):
-    """Input for ImportlyImportTool."""
-
-    url: str = Field(default=..., description="The absolute http(s) link to the video or audio to download.")
-    video_quality: str | None = Field(
-        default=None,
-        description="Optional highest video resolution: one of 'lowest', '144p', '240p', '360p', "
-        "'480p', '720p', '1080p', '1440p', '2160p', or 'best'. Defaults to 720p.",
-    )
-
-
-class ImportlyImportTool(_ImportlyTool):
-    """Download any video or audio link to a file through Importly."""
-
-    name: str = "Download a link with Importly"
-    description: str = (
-        "Download any video or audio link (YouTube, TikTok, X, Instagram, podcasts and 1,000+ other sites) to a "
-        "file through Importly, and get back a temporary URL to the downloaded file and its title. Keeps working "
-        "from servers where a direct download would be blocked. Input is the absolute URL, and optionally a target "
-        "video resolution like '1080p' or '720p'."
-    )
-    args_schema: type[BaseModel] = ImportlyImportToolSchema
-    max_cost_dollars: float = Field(default=1.0, gt=0)
-    """Cap the cost of a single import."""
-
-    def _output(self, data: dict[str, Any]) -> str:
-        result = data.get("result") or {}
-        media_url = result.get("mediaUrl")
-        if not isinstance(media_url, str):
-            raise ImportlyError("Importly finished the job but returned no file URL.")
-        title = result.get("title") or "file"
-        return f"{title}\n{media_url}"
-
-    def _run(self, url: str, video_quality: str | None = None, **kwargs: Any) -> str:
-        try:
-            body = clean(
-                {
-                    "url": check_url(url),
-                    "videoQuality": video_quality,
-                    "maxCostDollars": self.max_cost_dollars,
-                }
-            )
-            data = self._send("POST", "/import", None, body)
-            return self._output(self._await_job(data, "/import/status"))
-        except ImportlyError as exc:
-            return str(exc)
+        except Exception as exc:  # noqa: BLE001 - tools must return text, never raise into the agent
+            return f"Importly transcript tool error: {type(exc).__name__}"
 
 
 class ImportlyMetadataToolSchema(BaseModel):
@@ -287,7 +253,7 @@ class ImportlyMetadataTool(_ImportlyTool):
     description: str = (
         "Look up a video or audio link through Importly and get its title, duration in seconds, thumbnail URL, "
         "and whether it is a live stream, without downloading it. Use this to preview a link or check it works "
-        "before a larger import. Input is the absolute URL."
+        "before a larger job. Input is the absolute URL."
     )
     args_schema: type[BaseModel] = ImportlyMetadataToolSchema
 
@@ -308,3 +274,5 @@ class ImportlyMetadataTool(_ImportlyTool):
             return self._output(self._await_job(data, "/metadata/basic/status"))
         except ImportlyError as exc:
             return str(exc)
+        except Exception as exc:  # noqa: BLE001 - tools must return text, never raise into the agent
+            return f"Importly metadata tool error: {type(exc).__name__}"

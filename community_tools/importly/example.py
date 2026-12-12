@@ -14,17 +14,15 @@ import os
 from crewai import Agent, Crew, Process, Task
 from crewai.tools import BaseTool
 
-from tool import ImportlyImportTool, ImportlyMetadataTool, ImportlyTranscriptTool
+from tool import ImportlyMetadataTool, ImportlyTranscriptTool
 
 
 def direct_call(tools: list[BaseTool]) -> None:
     print("Direct call")
-    metadata, transcript, _import = tools
-    # ImportlyMetadataTool: title, duration, thumbnail for a link
+    metadata, _transcript = tools
+    # ImportlyMetadataTool: title, duration, thumbnail for a link. Metadata is the
+    # cheapest call, so the direct example uses it rather than the paid transcript.
     print(metadata.run(url="https://www.youtube.com/watch?v=jNQXAC9IVRw"))
-    print()
-    # ImportlyTranscriptTool: the transcript of the same link
-    print(transcript.run(url="https://www.youtube.com/watch?v=jNQXAC9IVRw"))
     print()
 
 
@@ -62,7 +60,7 @@ def main() -> None:
         print("Set IMPORTLY_API_KEY first. Get a key at https://www.importly.io/login?mode=signup")
         return
 
-    tools: list[BaseTool] = [ImportlyMetadataTool(), ImportlyTranscriptTool(), ImportlyImportTool()]
+    tools: list[BaseTool] = [ImportlyMetadataTool(), ImportlyTranscriptTool()]
     direct_call(tools)
 
     if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("MODEL"):
