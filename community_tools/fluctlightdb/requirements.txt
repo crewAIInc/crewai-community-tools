@@ -1,0 +1,2 @@
+crewai>=1.15.51
+crewai-fluctlightdb>=0.1.1
