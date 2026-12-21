@@ -7,25 +7,45 @@ StallRow's live `POST /v1/page-metadata` endpoint. There is no API key,
 account, or subscription: each call costs $0.005 USDC, paid over the
 x402 protocol on Base. Payment *is* the auth.
 
-How payment works (the `X402Client` below): the endpoint answers HTTP
-402 with an x402 v2 challenge; the client selects the `exact`/Base
-requirement, enforces the asset (USDC on Base), a hard per-call price
-cap, and an authorization validity-window ceiling *before* anything is
-signed, then signs an EIP-3009 `TransferWithAuthorization` as EIP-712
-typed data and retries with the `PAYMENT-SIGNATURE` header. The
-service's facilitator settles USDC on Base server-side.
+What a call does, plainly:
 
-Safety contract: the payer key is read from the
-`STALLROW_WALLET_PRIVATE_KEY` environment variable only — never a tool
-parameter, never logged. With no wallet configured the tool fails
-closed with an explanation and pays nothing. The cap
-(`STALLROW_MAX_PRICE_USDC`, or the tool's `max_price_usdc` parameter)
-defaults to exactly the endpoint's $0.005 price and refuses any higher
-price before signing. If a paid response is lost in transport, the
-client never authorizes a second payment for that call; it reports the
-payment and delivery states separately (`X402ResponseLostError`). The
-`eth_account` signer is imported lazily, at the moment a payment is
-actually attempted, so importing this module works without it.
+- **Spend.** Each call spends real USDC — $0.005 at the endpoint's
+  current price — from the wallet whose key is configured (see below).
+  A hard per-call cap (`STALLROW_MAX_PRICE_USDC`, or the tool's
+  `max_price_usdc` parameter) defaults to exactly $0.005 and refuses
+  any higher price before anything is signed.
+- **Key handling.** The payer key is read from the
+  `STALLROW_WALLET_PRIVATE_KEY` environment variable only — never a
+  tool parameter, never logged, never transmitted. It is used locally,
+  by the official x402 SDK's EVM signer, to sign an EIP-3009
+  `TransferWithAuthorization`; only the resulting signature leaves the
+  machine. With no wallet configured the tool fails closed with an
+  explanation and pays nothing.
+- **Third-party data flow.** The URL submitted to the tool is sent to
+  StallRow, a third-party service hosted on Railway
+  (`stall-row-production.up.railway.app`), which fetches the page and
+  returns its metadata. The signed payment is settled on Base by the
+  service's facilitator. Do not submit URLs whose disclosure to a
+  third party is a problem.
+- **Pinned recipient.** The 402 challenge names the payment recipient,
+  so this client pins it: a challenge whose `payTo` is not StallRow's
+  verified address (`0xb33552AD6a8Db13Da464674C40b90A82f80C79D5`,
+  read from the service's live challenges and its discovery document)
+  is refused before signing, so a tampered or redirected challenge
+  cannot send the payment elsewhere. The asset (USDC on Base) and the
+  authorization validity window (never more than 300 seconds, however
+  long the challenge asks for) are pinned the same way.
+
+Payment mechanics are the official x402 Python SDK's (`x402`
+package): it parses the challenge, builds and signs the payment
+payload, and encodes the `PAYMENT-SIGNATURE` header. This module adds
+the tool's safety policy around it — requirement selection, the price
+cap, the pins above — plus the fail-closed rule that a paid request
+whose response is lost in transport never authorizes a second payment
+for that call; it reports the payment and delivery states separately
+(`X402ResponseLostError`). The SDK is imported lazily, at the moment a
+payment is actually attempted, so importing this module works without
+it.
 
 Disclosure: this tool is a first-party service tool — the contributor
 operates the StallRow service it calls. The endpoint is live and
@@ -34,12 +54,9 @@ listed in the CDP Bazaar, priced at $0.005/call.
 
 from __future__ import annotations
 
-import base64
 from decimal import Decimal
 import json
 import os
-import secrets
-import time
 from typing import Any
 
 from crewai.tools import BaseTool
@@ -49,9 +66,14 @@ import requests
 
 BASE_NETWORK = "eip155:8453"
 BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+# StallRow's payment recipient, pinned. Read from the service's live
+# 402 challenges and its /.well-known/x402 discovery document
+# (verified 2026-12-21). A challenge naming any other recipient is
+# refused before signing: the endpoint must not get to choose where
+# the money goes.
+PINNED_PAY_TO = "0xb33552AD6a8Db13Da464674C40b90A82f80C79D5"
 USDC_DECIMALS = 6
 DEFAULT_MAX_PRICE_USDC = "0.005"
-DEFAULT_TIMEOUT_SECONDS = 300
 # Client-side ceiling on the EIP-3009 validity window: the endpoint
 # chooses maxTimeoutSeconds, but this client never signs an
 # authorization that stays settleable for longer than this, however
@@ -59,17 +81,10 @@ DEFAULT_TIMEOUT_SECONDS = 300
 MAX_TIMEOUT_SECONDS = 300
 PRIVATE_KEY_ENV_VAR = "STALLROW_WALLET_PRIVATE_KEY"
 MAX_PRICE_ENV_VAR = "STALLROW_MAX_PRICE_USDC"
-
-TRANSFER_WITH_AUTHORIZATION_TYPES = {
-    "TransferWithAuthorization": [
-        {"name": "from", "type": "address"},
-        {"name": "to", "type": "address"},
-        {"name": "value", "type": "uint256"},
-        {"name": "validAfter", "type": "uint256"},
-        {"name": "validBefore", "type": "uint256"},
-        {"name": "nonce", "type": "bytes32"},
-    ]
-}
+SDK_INSTALL_HINT = (
+    "the official 'x402' SDK is required to pay x402 endpoints; "
+    "install it with: pip install 'x402[evm,requests]'"
+)
 
 
 class X402Error(Exception):
@@ -92,160 +107,135 @@ class X402PaymentError(X402Error):
     """The payment flow failed (bad challenge, rejected payment, ...)."""
 
 
+class X402RecipientMismatchError(X402PaymentError):
+    """The challenge names a payment recipient other than the pinned one."""
+
+
 class X402ResponseLostError(X402PaymentError):
     """A paid request's response was lost; settlement is unconfirmed."""
 
 
-def parse_payment_required(response: requests.Response) -> dict[str, Any]:
-    """Parse the x402 v2 challenge from a 402 response.
+def _header_getter(response: requests.Response) -> Any:
+    """Case-insensitive header lookup over a response's headers.
+
+    Real `requests` headers are already case-insensitive; the explicit
+    fallbacks keep behaviour identical for plain-dict header maps.
+    """
+
+    def get(name: str) -> str | None:
+        value = response.headers.get(name)
+        if value is None:
+            value = response.headers.get(name.lower())
+        if value is None:
+            for key, candidate in response.headers.items():
+                if key.lower() == name.lower():
+                    return candidate
+        return value
+
+    return get
+
+
+def parse_payment_required(response: requests.Response) -> Any:
+    """Parse the x402 v2 challenge from a 402 response, via the SDK.
 
     The challenge travels base64-encoded in the `payment-required`
-    header; some stacks also put it in the JSON body. Raises
-    `X402PaymentError` when neither carries a usable challenge.
+    header, decoded with the SDK's `decode_payment_required_header`;
+    a v2 challenge carried in the JSON body instead is validated
+    against the SDK's `PaymentRequired` schema directly (the SDK's
+    HTTP parser covers the header form). Returns an SDK
+    `PaymentRequired`. Raises `X402PaymentError` when neither carries
+    a usable challenge.
     """
-    header = response.headers.get("payment-required")
+    try:
+        from x402.http.utils import decode_payment_required_header
+        from x402.schemas import PaymentRequired
+    except ImportError:
+        raise X402PaymentError(SDK_INSTALL_HINT) from None
+    header = _header_getter(response)("PAYMENT-REQUIRED")
     if header:
         try:
-            decoded = json.loads(base64.b64decode(header).decode("utf-8"))
-            if isinstance(decoded, dict) and decoded.get("accepts"):
-                return decoded
-        except (ValueError, UnicodeDecodeError):
+            parsed = decode_payment_required_header(header)
+            if isinstance(parsed, PaymentRequired):
+                return parsed
+        except ValueError:
             pass
     try:
         body = response.json()
     except ValueError:
         body = None
     if isinstance(body, dict) and body.get("accepts"):
-        return body
+        try:
+            return PaymentRequired.model_validate(body)
+        except ValueError:
+            pass
     raise X402PaymentError("402 response carried no parseable x402 payment challenge")
 
 
-def select_requirement(
-    challenge: dict[str, Any], network: str = BASE_NETWORK, scheme: str = "exact"
-) -> dict[str, Any]:
+def select_requirement(payment_required: Any) -> Any:
     """Pick the accepts entry this client can settle (exact EVM on Base)."""
-    accepts: list[dict[str, Any]] = challenge.get("accepts") or []
-    for entry in accepts:
-        if entry.get("scheme") == scheme and entry.get("network") == network:
+    for entry in payment_required.accepts:
+        if entry.scheme == "exact" and entry.network == BASE_NETWORK:
             return entry
-    offered = [(a.get("scheme"), a.get("network")) for a in accepts]
+    offered = [(a.scheme, a.network) for a in payment_required.accepts]
     raise X402PaymentError(
-        f"challenge offers no {scheme} requirement on {network}: {offered}"
+        f"challenge offers no exact requirement on {BASE_NETWORK}: {offered}"
     )
 
 
-def build_authorization(
-    from_address: str,
-    requirement: dict[str, Any],
-    *,
-    now: int | None = None,
-    nonce: str | None = None,
-) -> dict[str, str]:
-    """EIP-3009 authorization, string fields exactly as the reference
-    x402 EVM clients build them.
+def validate_requirement(requirement: Any, max_price_units: int) -> int:
+    """Enforce the tool's safety policy on one payment requirement.
 
-    The challenge's `maxTimeoutSeconds` is refused, before anything is
-    signed, when it is unusable or exceeds `MAX_TIMEOUT_SECONDS`: the
+    Every check runs before anything is signed: the asset must be
+    USDC on Base, the amount must fit the per-call cap, the recipient
+    must be StallRow's pinned `payTo`, and the validity window the
+    endpoint asks for must not exceed `MAX_TIMEOUT_SECONDS` — the
     endpoint alone must not be able to make a signed authorization
-    settleable for months or years after the call that produced it.
+    settleable for months or years after the call that produced it,
+    or payable to an address of its choosing. Returns the amount in
+    USDC base units.
     """
-    now = int(time.time()) if now is None else now
+    asset = str(requirement.asset or "")
+    if asset.lower() != BASE_USDC_ADDRESS.lower():
+        raise X402UnsupportedAssetError(
+            f"endpoint requires payment in asset {asset or '<missing>'}, "
+            f"but this client only settles USDC on Base ({BASE_USDC_ADDRESS})"
+        )
     try:
-        timeout = int(requirement.get("maxTimeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
+        amount_units = int(requirement.amount)
     except (TypeError, ValueError) as e:
         raise X402PaymentError(
-            "payment requirement carries no usable maxTimeoutSeconds: "
-            f"{requirement.get('maxTimeoutSeconds')!r}"
+            f"payment requirement carries no usable amount: {requirement!r}"
         ) from e
-    if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
+    if amount_units > max_price_units:
+        raise X402PriceCapExceededError(
+            f"endpoint requires ${Decimal(amount_units) / (10**USDC_DECIMALS)} "
+            f"USDC, above the per-call cap of "
+            f"${Decimal(max_price_units) / (10**USDC_DECIMALS)} USDC "
+            f"(raise {MAX_PRICE_ENV_VAR} to allow it)"
+        )
+    pay_to = str(requirement.pay_to or "")
+    if pay_to.lower() != PINNED_PAY_TO.lower():
+        raise X402RecipientMismatchError(
+            f"endpoint's challenge names payment recipient {pay_to or '<missing>'}, "
+            f"but this client only pays StallRow's pinned recipient "
+            f"{PINNED_PAY_TO}; refusing to sign"
+        )
+    timeout = requirement.max_timeout_seconds
+    if not isinstance(timeout, int) or timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
         raise X402PaymentError(
-            f"endpoint requires a payment validity window of {timeout} "
+            f"endpoint requires a payment validity window of {timeout!r} "
             f"seconds, outside the 1-{MAX_TIMEOUT_SECONDS} second window "
             "this client will sign"
         )
-    return {
-        "from": from_address,
-        "to": requirement["payTo"],
-        "value": str(requirement["amount"]),
-        "validAfter": "0",
-        "validBefore": str(now + timeout),
-        "nonce": nonce or ("0x" + secrets.token_hex(32)),
-    }
-
-
-def sign_authorization(
-    account: Any, requirement: dict[str, Any], authorization: dict[str, str]
-) -> str:
-    """EIP-712 sign the TransferWithAuthorization against the token
-    domain the challenge advertises in accepts.extra (name/version).
-
-    `account` is an eth_account LocalAccount.
-    """
-    extra = requirement.get("extra") or {}
-    if not extra.get("name") or not extra.get("version"):
-        raise X402PaymentError(
-            "payment requirement is missing EIP-712 domain parameters "
-            f"(extra.name/extra.version) for asset {requirement.get('asset')}"
-        )
-    network = requirement.get("network", BASE_NETWORK)
-    if not network.startswith("eip155:"):
-        raise X402PaymentError(f"unsupported network for EVM signing: {network}")
-    domain = {
-        "name": extra["name"],
-        "version": extra["version"],
-        "chainId": int(network.split(":", 1)[1]),
-        "verifyingContract": requirement["asset"],
-    }
-    message = {
-        "from": authorization["from"],
-        "to": authorization["to"],
-        "value": int(authorization["value"]),
-        "validAfter": int(authorization["validAfter"]),
-        "validBefore": int(authorization["validBefore"]),
-        "nonce": bytes.fromhex(authorization["nonce"].removeprefix("0x")),
-    }
-    signed = account.sign_typed_data(
-        domain_data=domain,
-        message_types=TRANSFER_WITH_AUTHORIZATION_TYPES,
-        message_data=message,
-    )
-    hex_sig: str = signed.signature.hex()
-    return hex_sig if hex_sig.startswith("0x") else "0x" + hex_sig
-
-
-def build_payment_payload(
-    challenge: dict[str, Any],
-    requirement: dict[str, Any],
-    authorization: dict[str, str],
-    signature: str,
-) -> dict[str, Any]:
-    """The x402 v2 PaymentPayload the paid retry carries.
-
-    The challenge's `extensions` (notably the Bazaar discovery
-    declaration) are echoed into the payload: facilitator catalogues
-    index a resource from the payment payload's bazaar extension, not
-    from the seller's 402.
-    """
-    payload: dict[str, Any] = {
-        "x402Version": challenge.get("x402Version", 2),
-        "resource": challenge.get("resource"),
-        "accepted": requirement,
-        "payload": {"authorization": authorization, "signature": signature},
-    }
-    extensions = challenge.get("extensions")
-    if extensions:
-        payload["extensions"] = extensions
-    return payload
-
-
-def encode_payment_header(payload: dict[str, Any]) -> str:
-    return base64.b64encode(
-        json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    return amount_units
 
 
 class X402Client:
     """Pays x402 v2 challenges for JSON POST endpoints, under a hard cap.
+
+    Challenge parsing, payload building, EIP-3009 signing, and header
+    encoding are the official x402 SDK's; this class owns the tool's
+    policy around them (see `validate_requirement`) and the HTTP flow.
 
     `private_key` is the payer's EVM private key (0x-prefixed). It is
     only ever used to sign EIP-3009 authorizations locally; it is never
@@ -300,30 +290,12 @@ class X402Client:
                 f"request failed: HTTP {response.status_code}: {response.text[:500]}"
             )
 
-        challenge = parse_payment_required(response)
-        requirement = select_requirement(challenge)
-        try:
-            amount_units = int(requirement["amount"])
-        except (KeyError, TypeError, ValueError) as e:
-            raise X402PaymentError(
-                f"payment requirement carries no usable amount: {requirement!r}"
-            ) from e
-
-        # The asset and the cap are enforced before the key is even
-        # looked at: a non-USDC asset or an over-cap price is refused
-        # without signing anything.
-        asset = str(requirement.get("asset") or "")
-        if asset.lower() != BASE_USDC_ADDRESS.lower():
-            raise X402UnsupportedAssetError(
-                f"endpoint requires payment in asset {asset or '<missing>'}, "
-                f"but this client only settles USDC on Base ({BASE_USDC_ADDRESS})"
-            )
-        if amount_units > self.max_price_units:
-            raise X402PriceCapExceededError(
-                f"endpoint requires ${Decimal(amount_units) / (10**USDC_DECIMALS)} "
-                f"USDC, above the per-call cap of ${self.max_price_usdc} USDC "
-                f"(raise {MAX_PRICE_ENV_VAR} to allow it)"
-            )
+        payment_required = parse_payment_required(response)
+        requirement = select_requirement(payment_required)
+        # Asset, cap, pinned recipient, and validity window are all
+        # enforced before the key is even looked at: a challenge that
+        # fails any of them is refused without signing anything.
+        amount_units = validate_requirement(requirement, self.max_price_units)
         if not self._private_key:
             raise X402NotConfiguredError(
                 f"endpoint requires a payment of "
@@ -332,12 +304,12 @@ class X402Client:
                 "funded Base wallet's private key to pay x402 endpoints"
             )
 
-        header = self._payment_header(challenge, requirement)
+        headers = self._payment_headers(payment_required, requirement)
         try:
             paid = requests.post(
                 url,
                 json=payload,
-                headers={"PAYMENT-SIGNATURE": header},
+                headers=headers,
                 timeout=timeout,
             )
         except requests.RequestException as e:
@@ -355,11 +327,60 @@ class X402Client:
             )
         return self._json_body(paid)
 
+    def _payment_headers(
+        self, payment_required: Any, requirement: Any
+    ) -> dict[str, str]:
+        """Build the PAYMENT-SIGNATURE header with the official x402 SDK.
+
+        The SDK client is configured with this client's own policy as
+        SDK spend controls (Base-only exact scheme, per-payment cap),
+        handed exactly the one pre-validated requirement, and returns
+        the signed payload; the SDK's HTTP client encodes it. The
+        challenge's extensions (notably the Bazaar discovery
+        declaration) ride along in the payload, as facilitator
+        catalogues index a resource from the payment payload's bazaar
+        extension, not from the seller's 402.
+        """
+        try:
+            from eth_account import Account
+            from x402 import SchemeRegistration, x402ClientConfig, x402ClientSync
+            from x402.http import x402HTTPClientSync
+            from x402.mechanisms.evm.exact import ExactEvmScheme
+        except ImportError:
+            raise X402PaymentError(SDK_INSTALL_HINT) from None
+        key = self._private_key or ""
+        if not key.startswith("0x"):
+            key = "0x" + key
+        try:
+            account = Account.from_key(key)
+        except (ValueError, TypeError) as e:
+            raise X402PaymentError(
+                f"{PRIVATE_KEY_ENV_VAR} is not a usable EVM private key"
+            ) from e
+        config = x402ClientConfig(
+            schemes=[
+                SchemeRegistration(
+                    network=BASE_NETWORK,
+                    client=ExactEvmScheme(signer=account),
+                )
+            ],
+            spend_controls={"max_amount_per_payment": f"${self.max_price_usdc}"},
+        )
+        http_client = x402HTTPClientSync(x402ClientSync.from_config(config))
+        selected = payment_required.model_copy(update={"accepts": [requirement]})
+        try:
+            payload = http_client.create_payment_payload(selected)
+        except Exception as e:
+            raise X402PaymentError(
+                f"the x402 SDK could not create a payment payload: {e}"
+            ) from e
+        return http_client.encode_payment_signature_header(payload)
+
     def _response_lost_error(
         self,
         url: str,
         payload: dict[str, Any],
-        requirement: dict[str, Any],
+        requirement: Any,
         timeout: int,
         cause: requests.RequestException,
     ) -> X402ResponseLostError:
@@ -382,16 +403,20 @@ class X402Client:
         except requests.RequestException:
             probe = None
         if probe is not None and probe.status_code == 402:
-            fresh: dict[str, Any] | None = None
+            fresh: Any = None
             try:
                 fresh = select_requirement(parse_payment_required(probe))
             except X402PaymentError:
                 fresh = None
             if fresh is not None:
                 probe_note = "the fresh challenge was re-read unpaid"
-                for field in ("network", "asset", "payTo", "amount"):
-                    old = str(requirement.get(field))
-                    new = str(fresh.get(field))
+                fields = (
+                    ("network", str(requirement.network), str(fresh.network)),
+                    ("asset", str(requirement.asset), str(fresh.asset)),
+                    ("payTo", str(requirement.pay_to), str(fresh.pay_to)),
+                    ("amount", str(requirement.amount), str(fresh.amount)),
+                )
+                for field, old, new in fields:
                     same = (
                         old.lower() == new.lower()
                         if field in ("asset", "payTo")
@@ -417,32 +442,6 @@ class X402Client:
                 f"({'; '.join(changed)})"
             )
         return X402ResponseLostError(message)
-
-    def _payment_header(
-        self, challenge: dict[str, Any], requirement: dict[str, Any]
-    ) -> str:
-        try:
-            from eth_account import Account
-        except ImportError:
-            raise X402PaymentError(
-                "the 'eth-account' package is required to sign x402 "
-                "payments; install it with: pip install eth-account"
-            ) from None
-        key = self._private_key or ""
-        if not key.startswith("0x"):
-            key = "0x" + key
-        try:
-            account = Account.from_key(key)
-        except (ValueError, TypeError) as e:
-            raise X402PaymentError(
-                f"{PRIVATE_KEY_ENV_VAR} is not a usable EVM private key"
-            ) from e
-        authorization = build_authorization(account.address, requirement)
-        signature = sign_authorization(account, requirement, authorization)
-        payload = build_payment_payload(
-            challenge, requirement, authorization, signature
-        )
-        return encode_payment_header(payload)
 
     @staticmethod
     def _json_body(response: requests.Response) -> dict[str, Any]:
@@ -478,13 +477,26 @@ class StallRowPageMetadataTool(BaseTool):
     shape, before an agent decides whether the full content is worth
     fetching.
 
-    There is no API key or account: the StallRow endpoint is paid
-    per call over the x402 protocol (USDC on Base). The payer wallet
-    comes from the `STALLROW_WALLET_PRIVATE_KEY` environment variable,
-    and a hard per-call cap (`STALLROW_MAX_PRICE_USDC`, default
+    Spend: there is no API key or account — the StallRow endpoint is
+    paid per call over the x402 protocol (USDC on Base), and each call
+    spends real USDC ($0.005 at the current price) from the payer
+    wallet. A hard per-call cap (`STALLROW_MAX_PRICE_USDC`, default
     $0.005 — exactly the endpoint's price) refuses any higher price
-    before anything is signed. With no wallet configured the tool
-    fails closed with an explanation instead of paying.
+    before anything is signed, and the payment recipient is pinned to
+    StallRow's verified address, so a challenge cannot redirect the
+    payment elsewhere.
+
+    Key handling: the payer wallet comes from the
+    `STALLROW_WALLET_PRIVATE_KEY` environment variable. The key is
+    used only to sign the payment authorization locally (via the
+    official x402 SDK) — it is never a tool parameter, never logged,
+    and never transmitted. With no wallet configured the tool fails
+    closed with an explanation instead of paying.
+
+    Third-party data flow: the URL passed to this tool is sent to
+    StallRow, a third-party service hosted on Railway, which fetches
+    the page and returns its metadata; the payment settles on Base
+    through the service's facilitator.
     """
 
     name: str = "StallRow Page Metadata"
