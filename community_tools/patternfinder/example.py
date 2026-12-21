@@ -1,7 +1,10 @@
-# Set PATTERN_MODEL (LangChain provider:model) and CREW_MODEL (CrewAI provider/model).
-# Install the chosen provider integrations. Set their credential variables if required,
-# for example OPENAI_API_KEY or ANTHROPIC_API_KEY.
-"""Install requirements.txt, then run this file from the example directory."""
+"""Install requirements.txt, then run this file from the example directory.
+
+Set PATTERN_MODEL (LangChain provider:model) and CREW_MODEL (CrewAI provider/model).
+Install the integrations for your chosen models. For any model that requires
+authentication, set its provider's credential environment variable before running
+the example, such as OPENAI_API_KEY or ANTHROPIC_API_KEY.
+"""
 
 import os
 
