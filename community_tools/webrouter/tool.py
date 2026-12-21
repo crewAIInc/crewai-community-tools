@@ -10,7 +10,9 @@ WebRouterResearchTool searches and reads pages with no key; a research
 backend such as Parallel answers on its own once given its key.
 WebRouterBrowserTool drives a browser on this machine (provider "local"),
 which needs Chrome or Chromium installed, for example through
-`playwright install chromium`. It can open any address this machine reaches.
+`playwright install chromium`. Construct it with enabled=True only for agents
+and pages you trust. The browser can reach internal sites available to its
+backend, including through redirects and page-triggered navigation.
 """
 
 from typing import Literal
@@ -295,6 +297,13 @@ class WebRouterBrowserInput(BaseModel):
 
 
 class WebRouterBrowserTool(BaseTool):
+    """Opt-in browser tool. Use a separate instance for each agent or task.
+
+    A single session shares page state, refs and cookies across calls on the
+    same instance, including calls from different threads. Use it sequentially;
+    concurrent calls can interfere. Close it when the task ends.
+    """
+
     name: str = "webrouter_browser"
     description: str = (
         "Drive a real browser for pages that need interaction: forms, buttons, "
@@ -304,6 +313,11 @@ class WebRouterBrowserTool(BaseTool):
         "when done. For a page that only needs reading, use webrouter_extract."
     )
     args_schema: type[BaseModel] = WebRouterBrowserInput
+    enabled: bool = Field(
+        default=False,
+        strict=True,
+        description="Opt in to browser access for trusted agents and pages.",
+    )
     provider: str = Field(
         default="local",
         description="Browser backend. 'local' launches Chrome or Chromium on this machine with no key.",
@@ -337,6 +351,8 @@ class WebRouterBrowserTool(BaseTool):
         submit: bool = False,
         key: str | None = None,
     ) -> str:
+        if not self.enabled:
+            return "Browser access is disabled. Enable it when constructing the tool."
         if action == "close":
             self.close()
             return "Browser session closed."
