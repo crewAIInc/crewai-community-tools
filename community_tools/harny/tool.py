@@ -74,6 +74,7 @@ class HarnyMemoryToolBase(BaseTool):
     user: str = Field(
         ...,
         min_length=1,
+        pattern=r"\S",
         description="Your id for the person this agent is talking to.",
     )
     level: Literal["low", "medium", "high", "extra-high"] = Field(
@@ -126,21 +127,7 @@ class HarnyMemoryToolBase(BaseTool):
 
     def _add_person(self) -> None:
         """Add the person to the Harny app: the first save for someone it has not seen."""
-        ensure_user = getattr(self._client, "ensure_user", None)
-        if callable(ensure_user):  # harny 0.1.9 and later
-            ensure_user(self.user)
-            return
-        # harny 0.1.8 has no public call that adds a person without an email:
-        # provision_user needs one and moves the client to that person's own key.
-        # So this sends POST /users with your id only (the request the next SDK
-        # release wraps as ensure_user) through the client's own request method, on
-        # the client's own address and app key. No address or key is rebuilt here.
-        self._client._request_json(
-            "POST",
-            "/users",
-            json_body={"identifier": self.user, "identifier_type": "app_id"},
-            auth_mode="app",
-        )
+        self._client.ensure_user(self.user)
 
 
 class HarnyRecallTool(HarnyMemoryToolBase):
