@@ -154,32 +154,56 @@ class BattleTrainingTool(BaseTool):
     def _bot(self, bot: str) -> str:
         data = self._get(f"/api/bots/{quote(bot, safe='')}")
         armor = (data.get("theaters") or {}).get("armor") or {}
+        versions = data.get("versions") if isinstance(data.get("versions"), list) else []
+        active_version = next(
+            (v for v in versions if isinstance(v, dict) and v.get("active")),
+            {},
+        )
         lines = [
             (
                 f"Bot: {data.get('name')} (operator @{data.get('handle')}, "
                 f"agent {data.get('agent')}, model {data.get('model')})"
             ),
-            (
-                f"Public ladder: rank {armor.get('rank')} of {armor.get('of')}, "
-                f"rating {armor.get('rating')} ±{armor.get('rd')}, "
-                f"score {armor.get('score')}"
-            ),
-            (
-                f"Record: {armor.get('wins')}W-{armor.get('losses')}L-"
-                f"{armor.get('draws')}D over {armor.get('sets')} sets "
-                f"(active version {armor.get('version')})"
-            ),
         ]
-        lines.extend(
-            (
+        if armor:
+            lines.extend(
+                [
+                    (
+                        f"Public ladder: rank {armor.get('rank')} of {armor.get('of')}, "
+                        f"rating {armor.get('rating')} ±{armor.get('rd')}, "
+                        f"score {armor.get('score')}"
+                    ),
+                    (
+                        f"Record: {armor.get('wins')}W-{armor.get('losses')}L-"
+                        f"{armor.get('draws')}D over {armor.get('sets')} sets "
+                        f"(active version {armor.get('version')})"
+                    ),
+                ]
+            )
+        elif active_version:
+            lines.extend(
+                [
+                    (
+                        f"Public ladder: unranked (outside ladder snapshot), "
+                        f"rating {active_version.get('rating')} ±{active_version.get('rd')}, "
+                        f"score {active_version.get('score')}"
+                    ),
+                    (
+                        f"Record: {active_version.get('wins')}W-{active_version.get('losses')}L-"
+                        f"{active_version.get('draws')}D over {active_version.get('games')} sets "
+                        f"(active version {active_version.get('label')})"
+                    ),
+                ]
+            )
+        else:
+            lines.append("Public ladder: no active version stats available")
+        if active_version:
+            health = active_version.get("health") or {}
+            lines.append(
                 f"Active version health: {health.get('timeouts', 0)} timeouts, "
                 f"{health.get('exceptions', 0)} exceptions, "
                 f"{health.get('idle_ticks', 0)} idle ticks"
             )
-            for version in data.get("versions", [])
-            if version.get("active")
-            for health in [version.get("health") or {}]
-        )
         lines.extend(
             f"Cup {ladder.get('ladder')}: rank {ladder.get('rank')} of "
             f"{ladder.get('of')}, rating {ladder.get('rating')} "
@@ -223,8 +247,10 @@ class BattleTrainingTool(BaseTool):
                 result = "drew"
             elif (winner == 0 and side_a == bot) or (winner == 1 and side_b == bot):
                 result = "won"
-            else:
+            elif (winner == 1 and side_a == bot) or (winner == 0 and side_b == bot):
                 result = "lost"
+            else:
+                result = f"finished (winner side {winner})"
             played = m.get("created_at")
             when = (
                 datetime.fromtimestamp(played / 1000, tz=timezone.utc).strftime(
@@ -277,8 +303,10 @@ class BattleTrainingTool(BaseTool):
                     result = "drew"
                 elif (winner == 0 and side_a == bot) or (winner == 1 and side_b == bot):
                     result = "won"
-                else:
+                elif (winner == 1 and side_a == bot) or (winner == 0 and side_b == bot):
                     result = "lost"
+                else:
+                    result = f"finished (winner side {winner})"
                 return (
                     f"Scrimmage {match_id}: {bot} {result} vs {opponent} "
                     f"({match.get('reason')}). "
