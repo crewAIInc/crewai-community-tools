@@ -12,18 +12,60 @@ The model cannot choose the path.
 from __future__ import annotations
 
 import os
-from typing import Any
+import unicodedata
+from typing import Annotated, Any
 
-from crewai.memory.types import MemoryRecord
+from crewai.memory import MemoryRecord
 from crewai.tools import BaseTool
 from crewai_fluctlightdb import FluctlightDBStorage
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr
 
 DEFAULT_PATH = "./.crewai-memory"
+MAX_SCOPE_LENGTH = 256
 
 
 def memory_path(path: str | None = None) -> str:
     return path or os.environ.get("FLUCTLIGHTDB_MEMORY_PATH") or DEFAULT_PATH
+
+
+def validate_scope(value: str) -> str:
+    """Check a scope path and return it in normalized form.
+
+    A scope is a `/`-separated path such as `/`, `/notes` or `/team/alpha`.
+    Surrounding whitespace and trailing slashes are removed, and a missing
+    leading `/` is added (`team/alpha` becomes `/team/alpha`). Rejected with a
+    `ValueError`: empty or whitespace-only text, more than 256 characters,
+    control or format characters, backslashes, `.` or `..` segments, and
+    empty segments such as `//`.
+    """
+    if not isinstance(value, str):
+        raise ValueError("scope must be a string")
+    scope = value.strip()
+    if not scope:
+        raise ValueError("scope must not be empty or whitespace only")
+    if len(scope) > MAX_SCOPE_LENGTH:
+        raise ValueError(f"scope must be at most {MAX_SCOPE_LENGTH} characters")
+    for char in scope:
+        if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Co", "Cn"}:
+            raise ValueError("scope must not contain control characters")
+    if "\\" in scope:
+        raise ValueError("scope must use '/' as the separator, not '\\'")
+    if not scope.startswith("/"):
+        scope = "/" + scope
+    scope = scope.rstrip("/") or "/"
+    if scope == "/":
+        return scope
+    for segment in scope[1:].split("/"):
+        if segment == "":
+            raise ValueError("scope must not contain empty segments ('//')")
+        if segment in {".", ".."}:
+            raise ValueError("scope must not contain '.' or '..' segments")
+        if segment != segment.strip():
+            raise ValueError("scope segments must not start or end with whitespace")
+    return scope
+
+
+Scope = Annotated[str, AfterValidator(validate_scope)]
 
 
 class FluctlightDBRememberInput(BaseModel):
@@ -34,9 +76,12 @@ class FluctlightDBRememberInput(BaseModel):
         pattern=r"\S",
         description="The note to store, in plain language.",
     )
-    scope: str = Field(
+    scope: Scope = Field(
         default="/",
-        description="Optional scope path, for example /notes or /team/alpha.",
+        description=(
+            "Optional scope path, for example /notes or /team/alpha. "
+            "Use letters, digits, '-', '_' and '/' only; no '.' or '..' segments."
+        ),
     )
 
 
@@ -54,7 +99,7 @@ class FluctlightDBRecallInput(BaseModel):
         le=20,
         description="Maximum number of notes to return.",
     )
-    scope_prefix: str | None = Field(
+    scope_prefix: Scope | None = Field(
         default=None,
         description="Optional scope prefix. /a matches /a and /a/b, not /ab.",
     )
@@ -88,7 +133,11 @@ class FluctlightDBRememberTool(_StoreMixin, BaseTool):
         if not text:
             return "Error: content is empty."
         try:
-            record = MemoryRecord(content=text, scope=scope or "/")
+            scope = validate_scope(scope)
+        except ValueError as error:
+            return f"Error: invalid scope ({error})."
+        try:
+            record = MemoryRecord(content=text, scope=scope)
             self._get_storage().save([record])
         except Exception as error:
             return f"Error: could not save the note ({type(error).__name__})."
@@ -116,6 +165,11 @@ class FluctlightDBRecallTool(_StoreMixin, BaseTool):
         text = query.strip()
         if not text:
             return "Error: query is empty."
+        if scope_prefix is not None:
+            try:
+                scope_prefix = validate_scope(scope_prefix)
+            except ValueError as error:
+                return f"Error: invalid scope_prefix ({error})."
         try:
             hits = self._get_storage().recall_text(
                 text, limit=limit, scope_prefix=scope_prefix
