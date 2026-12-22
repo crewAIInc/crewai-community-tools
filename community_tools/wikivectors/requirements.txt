@@ -1,0 +1,2 @@
+crewai>=0.150
+wikivectors>=0.34.0,<1
