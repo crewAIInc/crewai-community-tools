@@ -53,11 +53,15 @@ def _http_url(value: str) -> str:
 
 def _api_key(explicit: SecretStr | None) -> str:
     key = explicit.get_secret_value() if explicit else os.environ.get(API_KEY_ENV)
+    key = (key or "").strip()
     if not key:
         raise ValueError(
             f"Set {API_KEY_ENV} or pass api_key to use the TinyFish tools. "
             "Create a key at https://agent.tinyfish.ai/api-keys."
         )
+    # requests quotes a header value it rejects, so a bad key must not reach it.
+    if not (key.isascii() and key.isprintable()):
+        raise ValueError(f"{API_KEY_ENV} contains invalid characters. Copy it again.")
     return key
 
 
@@ -70,8 +74,16 @@ def _headers(key: str) -> dict[str, str]:
 
 
 def _error_text(service: str, response: requests.Response, key: str) -> str:
-    body = response.text[:300].replace(key, "[redacted]")
+    body = response.text.replace(key, "[redacted]")[:300]
     return f"TinyFish {service} error {response.status_code}: {body}"
+
+
+def _json_object(response: requests.Response) -> dict[str, Any] | None:
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 class TinyFishSearchInput(BaseModel):
@@ -154,12 +166,11 @@ class TinyFishSearchTool(BaseTool):
                 timeout=self.timeout,
             )
         except requests.RequestException as error:
-            return f"TinyFish Search request failed: {error}"
+            return f"TinyFish Search request failed: {type(error).__name__}"
         if not response.ok:
             return _error_text("Search", response, key)
-        try:
-            data = response.json()
-        except ValueError:
+        data = _json_object(response)
+        if data is None:
             return _error_text("Search", response, key)
         results = data.get("results") or []
         if not results:
@@ -221,12 +232,11 @@ class TinyFishFetchTool(BaseTool):
                 timeout=self.timeout,
             )
         except requests.RequestException as error:
-            return f"TinyFish Fetch request failed: {error}"
+            return f"TinyFish Fetch request failed: {type(error).__name__}"
         if not response.ok:
             return _error_text("Fetch", response, key)
-        try:
-            data = response.json()
-        except ValueError:
+        data = _json_object(response)
+        if data is None:
             return _error_text("Fetch", response, key)
         pages = []
         for result in data.get("results") or []:
@@ -291,7 +301,10 @@ class TinyFishAgentTool(BaseTool):
         description="Run through a proxy in this country, for example 'US'.",
     )
     max_duration_seconds: int | None = Field(
-        default=None, ge=1, le=900, description="Stop the run after this many seconds."
+        default=None,
+        ge=1,
+        le=900,
+        description="Server-side limit. Defaults to timeout, or 300 if shorter.",
     )
     model_config = ConfigDict(validate_assignment=True)
     timeout: float = Field(
@@ -330,10 +343,13 @@ class TinyFishAgentTool(BaseTool):
                 "enabled": True,
                 "country_code": self.proxy_country_code.upper(),
             }
-        if self.max_duration_seconds:
-            payload["agent_config"] = {
-                "max_duration_seconds": self.max_duration_seconds
-            }
+        # Runs have no server-side limit by default. Always send one, so a run
+        # still ends if this process dies while polling. The API asks for at
+        # least 300 seconds; a shorter timeout is enforced by the cancel below.
+        payload["agent_config"] = {
+            "max_duration_seconds": self.max_duration_seconds
+            or max(300, int(self.timeout))
+        }
 
         # Start the run with run-async and poll it, so a slow run can be
         # cancelled and its run_id returned. This method never raises once a
@@ -348,13 +364,10 @@ class TinyFishAgentTool(BaseTool):
                 timeout=30,
             )
         except requests.RequestException as error:
-            return f"TinyFish Agent request failed: {error}"
+            return f"TinyFish Agent request failed: {type(error).__name__}"
         if not response.ok:
             return _error_text("Agent", response, key)
-        try:
-            run_id = response.json().get("run_id")
-        except ValueError:
-            run_id = None
+        run_id = (_json_object(response) or {}).get("run_id")
         if not run_id:
             return _error_text("Agent", response, key)
 
@@ -362,33 +375,34 @@ class TinyFishAgentTool(BaseTool):
         data: dict[str, Any] = {"run_id": run_id, "status": "PENDING"}
         while True:
             time.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
-            try:
-                poll = requests.get(
-                    f"{AGENT_BASE_URL}/v1/runs/{run_id}", headers=headers, timeout=30
-                )
-                if poll.ok:
-                    data = poll.json()
-            except (requests.RequestException, ValueError):
-                pass
+            data = self._call("GET", f"/v1/runs/{run_id}", headers) or data
             if data.get("status") in TERMINAL_STATUSES:
                 break
             if time.monotonic() >= deadline:
-                try:
-                    requests.post(
-                        f"{AGENT_BASE_URL}/v1/runs/{run_id}/cancel",
-                        headers=headers,
-                        timeout=30,
+                cancel = self._call("POST", f"/v1/runs/{run_id}/cancel", headers) or {}
+                status = cancel.get("status")
+                if status in ("COMPLETED", "FAILED"):
+                    # The run ended before the cancel, so return its outcome.
+                    final = self._call("GET", f"/v1/runs/{run_id}", headers) or {}
+                    if final.get("status") in TERMINAL_STATUSES:
+                        data = final
+                        break
+                    outcome = f"It ended as {status}, but its result could not be read."
+                elif status == "CANCELLED":
+                    outcome = "It was cancelled."
+                else:
+                    status = data.get("status")
+                    outcome = (
+                        "The cancel was not confirmed, so it may still be running."
                     )
-                except requests.RequestException:
-                    pass
                 return json.dumps(
                     {
                         "run_id": run_id,
-                        "status": data.get("status"),
+                        "status": status,
                         "error": (
-                            f"Run did not finish within {self.timeout:.0f} seconds "
-                            "and was cancelled. Do not start the same task again "
-                            "without a narrower goal."
+                            f"Run did not finish within {self.timeout:.0f} seconds. "
+                            f"{outcome} Do not start the same task again without a "
+                            "narrower goal."
                         ),
                     }
                 )
@@ -401,3 +415,13 @@ class TinyFishAgentTool(BaseTool):
             ensure_ascii=False,
             default=str,
         )
+
+    @staticmethod
+    def _call(method: str, path: str, headers: dict[str, str]) -> dict[str, Any] | None:
+        try:
+            response = requests.request(
+                method, f"{AGENT_BASE_URL}{path}", headers=headers, timeout=30
+            )
+        except requests.RequestException:
+            return None
+        return _json_object(response) if response.ok else None
