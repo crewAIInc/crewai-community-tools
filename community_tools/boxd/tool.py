@@ -19,6 +19,20 @@ Machine lifecycle (all three tools):
         delete_after so boxd deletes the machine on its own.
     machine_id="...": use an existing machine and never delete it. A stopped
         machine is started first.
+
+Guards against runaway cost. Each tool instance has its own counts, which last
+as long as the instance. None turns a limit off:
+    allow_exec: BoxdExecTool and BoxdPythonTool refuse to be built without
+        allow_exec=True, so an agent can run code only when you say so.
+    max_machines (default 10): machines the tool may create. In the default mode
+        every call creates one, so this is also its number of calls.
+    max_exec_calls (default 100): commands BoxdExecTool or BoxdPythonTool may
+        run. BoxdFileTool runs no commands of the agent's and has no such limit.
+    command_timeout (default 300): seconds a command may run. A call can ask for
+        less, never for more. A process the command left in the background can
+        outlive it, until the machine is deleted.
+    delete_after (default None): seconds after which boxd deletes a machine on
+        its own. Set it: a process that is killed cleans up nothing.
 """
 
 from __future__ import annotations
@@ -35,7 +49,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from boxd import Boxd
+from boxd import Boxd, NotFoundError
 from crewai.tools import BaseTool, EnvVar
 from pydantic import (
     BaseModel,
@@ -61,6 +75,7 @@ _ENV_VARS = [
 
 
 MAX_LIST_ENTRIES = 1000
+MAX_LIST_DEPTH = 20
 _CREATE_PARAMS = frozenset(
     {
         "vcpu",
@@ -82,6 +97,10 @@ def _never_cache(_args: Any = None, _result: Any = None) -> bool:
 
 def _error(exc: Exception) -> dict[str, str]:
     return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+class BoxdLimitError(RuntimeError):
+    """The tool reached max_machines or max_exec_calls."""
 
 
 class BoxdBaseTool(BaseTool):
@@ -133,7 +152,19 @@ class BoxdBaseTool(BaseTool):
     )
     command_timeout: float | None = Field(
         default=300.0,
-        description="Seconds a command may run when a call passes none. None: no limit.",
+        gt=0,
+        description=(
+            "Seconds a command may run. A call can ask for less, not for more. "
+            "None: no limit."
+        ),
+    )
+    max_machines: int | None = Field(
+        default=10,
+        ge=0,
+        description=(
+            "Machines this tool may create, failed creates included. After that "
+            "it returns an error. None: no limit."
+        ),
     )
     delete_after: int | None = Field(
         default=None,
@@ -150,6 +181,8 @@ class BoxdBaseTool(BaseTool):
     _persistent_machine_id: str | None = PrivateAttr(default=None)
     _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
     _cleanup_registered: bool = PrivateAttr(default=False)
+    _count_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _machines_created: int = PrivateAttr(default=0)
 
     @field_validator("create_params")
     @classmethod
@@ -182,12 +215,27 @@ class BoxdBaseTool(BaseTool):
             return self._client
 
     def _command_timeout(self, timeout: float | None) -> float | None:
-        return timeout if timeout is not None else self.command_timeout
+        if timeout is None or self.command_timeout is None:
+            return timeout if timeout is not None else self.command_timeout
+        return min(timeout, self.command_timeout)
 
     def _command_env(self, env: dict[str, str] | None) -> dict[str, str] | None:
         if not self.env:
             return env
         return {**self.env, **(env or {})}
+
+    def _count_machine(self) -> None:
+        """Count a machine before creating it, so parallel calls stay under the limit."""
+        with self._count_lock:
+            if (
+                self.max_machines is not None
+                and self._machines_created >= self.max_machines
+            ):
+                raise BoxdLimitError(
+                    f"Reached this tool's limit of max_machines={self.max_machines}. "
+                    "Do not retry."
+                )
+            self._machines_created += 1
 
     def _create_machine(self) -> str:
         params: dict[str, Any] = dict(self.create_params or {})
@@ -197,10 +245,11 @@ class BoxdBaseTool(BaseTool):
             params["delete_after"] = self.delete_after
         name = f"{self.name_prefix}-{uuid.uuid4().hex[:8]}"
         client = self._get_client()
+        self._count_machine()
         machine = client.machines.create(name, isolated=True, **params)
         try:
             client.machines.wait_until_ready(machine.id, timeout=self.ready_timeout)
-        except Exception:
+        except BaseException:  # Ctrl-C too: nobody else knows this machine yet
             self._delete_machine(machine.id)
             raise
         return str(machine.id)
@@ -229,12 +278,16 @@ class BoxdBaseTool(BaseTool):
         machines = self._get_client().machines
         try:
             machines.delete(machine_id)
+        except NotFoundError:
+            return  # already gone, for example through delete_after
         except Exception:
             logger.debug(
                 "Retrying delete of boxd machine %s", machine_id, exc_info=True
             )
             try:
                 machines.delete(machine_id)
+            except NotFoundError:
+                return
             except Exception:
                 logger.warning(
                     "Could not delete boxd machine %s; delete it by hand.",
@@ -272,6 +325,49 @@ class BoxdBaseTool(BaseTool):
                 self._delete_machine(machine_id)
 
 
+class BoxdCodeTool(BoxdBaseTool):
+    """Opt-in and call limit for the tools that run code an agent wrote."""
+
+    allow_exec: bool = Field(
+        default=False,
+        description="Must be True: the tool lets an agent run code in a machine you pay for.",
+    )
+    max_exec_calls: int | None = Field(
+        default=100,
+        ge=0,
+        description=(
+            "Commands this tool may run, failed ones included. After that it "
+            "returns an error. None: no limit."
+        ),
+    )
+
+    _exec_calls: int = PrivateAttr(default=0)
+
+    @model_validator(mode="after")
+    def _exec_is_opt_in(self) -> BoxdCodeTool:
+        if not self.allow_exec:
+            raise ValueError(
+                f"{type(self).__name__} lets an agent run code in a boxd machine. "
+                "Pass allow_exec=True to turn it on."
+            )
+        return self
+
+    def _with_machine(self, work: Any) -> Any:
+        with self._count_lock:
+            if (
+                self.max_exec_calls is not None
+                and self._exec_calls >= self.max_exec_calls
+            ):
+                return _error(
+                    BoxdLimitError(
+                        "Reached this tool's limit of "
+                        f"max_exec_calls={self.max_exec_calls}. Do not retry."
+                    )
+                )
+            self._exec_calls += 1
+        return super()._with_machine(work)
+
+
 class BoxdExecInput(BaseModel):
     command: str = Field(..., description="Shell command to run in the machine.")
     cwd: str | None = Field(
@@ -282,11 +378,12 @@ class BoxdExecInput(BaseModel):
     )
     timeout: float | None = Field(
         default=None,
-        description="Seconds before the command is killed. Default: the tool's command_timeout (300).",
+        gt=0,
+        description="Seconds before the command is killed. The tool's own limit still applies.",
     )
 
 
-class BoxdExecTool(BoxdBaseTool):
+class BoxdExecTool(BoxdCodeTool):
     name: str = "boxd_exec"
     description: str = (
         "Run a shell command in a boxd machine (an Ubuntu VM) and get its exit "
@@ -327,11 +424,12 @@ class BoxdPythonInput(BaseModel):
     )
     timeout: float | None = Field(
         default=None,
-        description="Seconds before the run is killed. Default: the tool's command_timeout (300).",
+        gt=0,
+        description="Seconds before the run is killed. The tool's own limit still applies.",
     )
 
 
-class BoxdPythonTool(BoxdBaseTool):
+class BoxdPythonTool(BoxdCodeTool):
     name: str = "boxd_python"
     description: str = (
         "Run a block of Python in a boxd machine (an Ubuntu VM with python3) and "
@@ -397,7 +495,10 @@ class BoxdFileInput(BaseModel):
         default=False, description="'delete': remove a directory and its contents."
     )
     depth: int = Field(
-        default=1, ge=1, description="'list': how many levels to recurse."
+        default=1,
+        ge=1,
+        le=MAX_LIST_DEPTH,
+        description=f"'list': how many levels to recurse, at most {MAX_LIST_DEPTH}.",
     )
 
     @model_validator(mode="after")
@@ -500,7 +601,9 @@ class BoxdFileTool(BoxdBaseTool):
         entries: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         level = [path]
-        for current_depth in range(depth):
+        for current_depth in range(min(depth, MAX_LIST_DEPTH)):
+            if not level:
+                break
             nxt: list[str] = []
             for directory in level:
                 try:

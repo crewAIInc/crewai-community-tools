@@ -63,13 +63,22 @@ def run_crew(shell: BoxdExecTool, files: BoxdFileTool, python: BoxdPythonTool) -
 
 def main() -> None:
     # One machine for the whole run: the shell tool creates it, the others attach.
-    shell = BoxdExecTool(persistent=True)
+    # The tools that run code are opt-in (allow_exec) and stop at their limits.
+    shell = BoxdExecTool(
+        allow_exec=True,
+        persistent=True,
+        max_machines=1,
+        max_exec_calls=20,
+        delete_after=3600,  # boxd deletes the machine after an hour, whatever happens here
+    )
     started = shell.run(command="true")
     if "error" in started:
         print("Could not start a boxd machine:", started["error"])
         return
     files = BoxdFileTool(machine_id=shell.active_machine_id)
-    python = BoxdPythonTool(machine_id=shell.active_machine_id)
+    python = BoxdPythonTool(
+        allow_exec=True, machine_id=shell.active_machine_id, max_exec_calls=20
+    )
     try:
         direct_call(shell, files, python)
 
