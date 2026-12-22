@@ -129,7 +129,7 @@ class TinyFishSearchTool(BaseTool):
     )
     args_schema: type[BaseModel] = TinyFishSearchInput
     api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, hide_input_in_errors=True)
     timeout: float = Field(default=30.0, gt=0, le=300)
 
     def _run(
@@ -204,7 +204,7 @@ class TinyFishFetchTool(BaseTool):
     max_chars_per_page: int | None = Field(
         default=20000, description="Cap on each page's content. None for no cap."
     )
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, hide_input_in_errors=True)
     timeout: float = Field(default=150.0, gt=0, le=600)
 
     def _run(
@@ -306,7 +306,7 @@ class TinyFishAgentTool(BaseTool):
         le=900,
         description="Server-side limit. Defaults to timeout, or 300 if shorter.",
     )
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, hide_input_in_errors=True)
     timeout: float = Field(
         default=900.0,
         gt=0,
