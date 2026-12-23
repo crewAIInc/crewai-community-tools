@@ -1,0 +1,2 @@
+crewai>=0.86
+crewai-agent-memory-mini>=0.1.0
