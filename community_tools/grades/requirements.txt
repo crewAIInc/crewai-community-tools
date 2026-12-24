@@ -1,2 +1,2 @@
-crewai>=0.150.0
+crewai>=0.150
 requests>=2.31.0
